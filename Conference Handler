@@ -1,0 +1,164 @@
+/***** MASTER AGGREGATION TARGET *****/
+const MASTER = {
+  spreadsheetId: "1CvGdUwTtsuxs1WPsANrr122IV0In9JS4jz5n6aF-PW4", // <— the single, master spreadsheet ID
+  sheetName: "All Responses"                        // the tab to write into (created if missing)
+};
+
+/***** CONFIG *****/
+// Add one entry per form's response spreadsheet.
+// - spreadsheetId: the linked *spreadsheet* ID (not the Form ID)
+// - sheetName: usually "Form Responses 2"
+// - eventDate: date of the conferences (month is 0-based; 9 = October)
+// - cols: zero-based column indices (A=0, B=1, ...)
+// - guestsFixed: fixed guests for this specific form (e.g., Leah + that form's teacher)
+// - calendarId: "primary" or a specific calendar's ID
+const CONFIG = [
+  {
+    label: "Test",
+    spreadsheetId: "1WkynyhuVnXJX6WKM_1AZsqBH8Z1LdAggf4pD7ScUg4M",
+    sheetName: "Test Conference Sign Up (Responses)",
+    eventDate: new Date(new Date().getFullYear(), 9, 30), // Oct 30 this year
+    cols: { email: 1, name: 2, student: 3, timeRange: 4, virtualFlag: 6 },
+    guestsFixed: ["leah.tomlin@corvallis.k12.or.us", "chs.sub@corvallis.k12.or.us"],
+    calendarId: "primary"
+  },
+];
+
+
+/***** MAIN HANDLER *****/
+function handleFormSubmit(e) {
+  if (!e || !e.values || !e.source) return;
+
+  // Find which spreadsheet fired this submission
+  const sourceId = e.source.getId();
+  const cfg = CONFIG.find(c => c.spreadsheetId === sourceId);
+  if (!cfg) return;
+
+  const data = e.values; // [Timestamp, Email(B), Name(C), Student(D), TimeRange(E), ..., Virtual(G)]
+  const { email, name, student, timeRange, virtualFlag } = cfg.cols;
+
+  const emailVal   = data[email];
+  const nameVal    = data[name];
+  const studentVal = data[student];
+  const timeStr    = String(data[timeRange] || "");
+  const virtualVal = String(data[virtualFlag] || "");
+
+  if (!emailVal || !nameVal || !studentVal || !timeStr) return;
+
+  // Parse "H:MM - H:MM"
+  const parts = timeStr.split(" - ");
+  if (parts.length !== 2) return;
+
+  const startObj = parseHourMin(parts[0]);
+  const endObj   = parseHourMin(parts[1]);
+
+  const d = cfg.eventDate;
+  const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), startObj.h, startObj.m);
+  const end   = new Date(d.getFullYear(), d.getMonth(), d.getDate(), endObj.h, endObj.m);
+
+  const isVirtual = /virtual/i.test(virtualVal);
+
+  const baseTitle = "Test- Conference for " + studentVal + " with " + nameVal;
+  const title = (isVirtual ? "*Virtual* " : "") + baseTitle;
+
+  const description =
+    "Conference scheduled for " + nameVal + " (Email: " + emailVal + ").\n" +
+    "Student: " + studentVal +
+    (isVirtual ? "\nFormat: Virtual (a Google Meet link will be added)" : "");
+
+  // Attendees: form submitter + per-form fixed guests
+  const attendees = [{ email: emailVal }].concat(cfg.guestsFixed.map(x => ({ email: x })));
+
+  const tz = Session.getScriptTimeZone();
+  const resource = {
+    summary: title,
+    description: description,
+    start: { dateTime: start.toISOString(), timeZone: tz },
+    end:   { dateTime: end.toISOString(),   timeZone: tz },
+    attendees: attendees
+  };
+
+  // Add Meet link if virtual
+  if (isVirtual) {
+    resource.conferenceData = {
+      createRequest: {
+        requestId: Utilities.getUuid(),
+        conferenceSolutionKey: { type: "hangoutsMeet" }
+      }
+    };
+  }
+
+  // Create event
+  const created = Calendar.Events.insert(resource, cfg.calendarId, {
+    conferenceDataVersion: 1,
+    sendUpdates: "all"
+  });
+
+  // === AGGREGATE TO MASTER ===
+  try {
+    const masterSS = SpreadsheetApp.openById(MASTER.spreadsheetId);
+    const masterSh = masterSS.getSheetByName(MASTER.sheetName) || masterSS.insertSheet(MASTER.sheetName);
+
+    // Initialize headers if blank
+    if (masterSh.getLastRow() === 0) {
+      masterSh.appendRow([
+        "Timestamp (Form)", "Email", "Staff Name", "Student", "Time Range",
+        "Translator Needed?", "Virtual Column (G)", "Virtual? (Y/N)",
+        "Meet Link", "Event Id", "Teacher", "Source Sheet URL"
+      ]);
+    }
+
+    const meetLink = created && created.hangoutLink ? created.hangoutLink : "";
+    const eventId = created && created.id ? created.id : "";
+    const sourceUrl = "https://docs.google.com/spreadsheets/d/" + cfg.spreadsheetId + "/edit";
+
+    // data is the original e.values row; we’ll append helpful extras
+    const row = [
+      data[0] || new Date(),  // Timestamp from form (A)
+      data[1] || "",          // Email (B)
+      data[2] || "",          // Staff Name (C)
+      data[3] || "",          // Student (D)
+      data[4] || "",          // Time Range (E)
+      data[5] || "",          // Col F (if present)
+      data[6] || "",          // Original Virtual column text (G)
+      isVirtual ? "Y" : "N",  // Normalized virtual flag
+      meetLink,               // Meet link (if any)
+      eventId,                // Google Calendar event id
+      cfg.label,              // Which form/teacher this came from
+      sourceUrl               // Link to the source response sheet
+    ];
+
+    masterSh.appendRow(row);
+  } catch (err) {
+    Logger.log("Master aggregation error: " + err);
+  }
+}
+
+/***** UTILITIES *****/
+function parseHourMin(hm) {
+  const [hStr, mStr] = String(hm).trim().split(":");
+  let h = parseInt(hStr, 10);
+  const m = parseInt(mStr, 10);
+  // Your original rule: treat 1–5 as PM
+  if (h >= 1 && h <= 5) h += 12;
+  return { h: h, m: m };
+}
+
+/***** TRIGGER SETUP *****/
+// Run this once after you fill out CONFIG to install a form-submit trigger for each spreadsheet.
+function registerAllTriggers() {
+  const existing = ScriptApp.getProjectTriggers();
+  const existingBySourceId = {};
+  existing.forEach(t => {
+    const sid = t.getTriggerSourceId && t.getTriggerSourceId();
+    if (sid) existingBySourceId[sid] = true;
+  });
+
+  CONFIG.forEach(cfg => {
+    if (existingBySourceId[cfg.spreadsheetId]) return; // already have a trigger for this sheet
+    ScriptApp.newTrigger('handleFormSubmit')
+      .forSpreadsheet(cfg.spreadsheetId)
+      .onFormSubmit()
+      .create();
+  });
+}
